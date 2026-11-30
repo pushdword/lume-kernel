@@ -14,6 +14,7 @@ static struct
     void *memory;
     unsigned pages, remaining;
 } receive_allocations[64];
+static unsigned last_receive_pages;
 
 uint64_t lume_pages_alloc_span(unsigned pages)
 {
@@ -24,6 +25,7 @@ uint64_t lume_pages_alloc_span(unsigned pages)
             assert(memory);
             receive_allocations[i].memory = memory;
             receive_allocations[i].pages = receive_allocations[i].remaining = pages;
+            last_receive_pages = pages;
             return (uintptr_t)memory;
         }
     abort();
@@ -357,6 +359,36 @@ u8_t pbuf_free(struct pbuf *p)
     return 1;
 }
 
+static void growing_ring(void)
+{
+    unsigned char data[7232];
+    for (unsigned i = 0; i < sizeof(data); ++i)
+        data[i] = (unsigned char)(i * 19u + i / 256u);
+    struct lume_stream_request request = {
+        .version = LUME_IO_VERSION, .port = 8095, .address = {172, 30, 1, 163}};
+    assert(!lume_stream_call(2, LUME_STREAM_CONNECT, &request));
+    struct pbuf initial = {.payload = data, .len = 4096, .tot_len = 4096};
+    assert(pcb.recv(pcb.callback_arg, &pcb, &initial, ERR_OK) == ERR_OK);
+    assert(last_receive_pages == 1);
+    request.count = 3072;
+    assert(lume_stream_call(2, LUME_STREAM_RECEIVE, &request) == 3072);
+    assert(!memcmp(request.data, data, 3072));
+
+    struct pbuf wrap = {.payload = data + 4096, .len = 3072, .tot_len = 3072};
+    assert(pcb.recv(pcb.callback_arg, &pcb, &wrap, ERR_OK) == ERR_OK);
+    assert(last_receive_pages == 1);
+    struct pbuf append = {.payload = data + 7168, .len = 64, .tot_len = 64};
+    assert(pcb.recv(pcb.callback_arg, &pcb, &append, ERR_OK) == ERR_OK);
+    assert(last_receive_pages == 2);
+    request.count = 4096;
+    assert(lume_stream_call(2, LUME_STREAM_RECEIVE, &request) == 4096);
+    assert(!memcmp(request.data, data + 3072, 4096));
+    request.count = 64;
+    assert(lume_stream_call(2, LUME_STREAM_RECEIVE, &request) == 64);
+    assert(!memcmp(request.data, data + 7168, 64));
+    assert(!lume_stream_call(2, LUME_STREAM_CLOSE, &request));
+}
+
 static void chained_ring(void)
 {
     notifications = 0;
@@ -631,6 +663,7 @@ int main(void)
     r.version = 0;
     assert(lume_stream_call(2, LUME_STREAM_CONNECT, &r) == -LUME_EINVAL);
     chained_ring();
+    growing_ring();
     netif_default = NULL;
     r = (struct lume_stream_request){
         .version = LUME_IO_VERSION, .port = 8095, .address = {127, 0, 0, 1}};

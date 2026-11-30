@@ -12,9 +12,10 @@
 #include <string.h>
 
 #define STREAM_RECEIVE_BYTES LUME_NET_TCP_WINDOW
+#define STREAM_PAGE_BYTES 4096u
 #define STREAM_PACKET_COUNT 4u
 
-_Static_assert(STREAM_RECEIVE_BYTES >= TCP_WND && !(STREAM_RECEIVE_BYTES % 4096),
+_Static_assert(STREAM_RECEIVE_BYTES >= TCP_WND && !(STREAM_RECEIVE_BYTES % STREAM_PAGE_BYTES),
                "TCP receive storage must cover the advertised window");
 
 static void stream_pause(void)
@@ -138,21 +139,36 @@ void lume_stream_publish(void)
         publish_stream(streams + i, 0, 0);
 }
 
+static void release_receive_buffer(const struct stream *stream)
+{
+    for (unsigned i = 0; i < stream->data_pages; ++i)
+        if (!lume_page_free((uintptr_t)stream->data + (uint64_t)i * STREAM_PAGE_BYTES))
+            lume_fail("stream receive buffer release");
+    receive_pages -= stream->data_pages;
+}
+
 static bool receive_buffer(struct stream *stream, unsigned pages)
 {
-    if (stream->data)
+    if (pages <= stream->data_pages)
         return true;
-    if (pages > LUME_NET_RECEIVE_PAGES - receive_pages)
+    if (pages - stream->data_pages > LUME_NET_RECEIVE_PAGES - receive_pages)
         return false;
-    receive_pages += pages;
     uint64_t memory = lume_pages_alloc_span(pages);
     if (!memory)
-    {
-        receive_pages -= pages;
         return false;
+    unsigned char *data = (void *)(uintptr_t)memory;
+    if (stream->count)
+    {
+        unsigned end = stream->data_pages * STREAM_PAGE_BYTES - stream->first;
+        unsigned first = stream->count < end ? stream->count : end;
+        lume_worker_copy(data, stream->data + stream->first, first);
+        lume_worker_copy(data + first, stream->data, stream->count - first);
     }
-    stream->data = (void *)(uintptr_t)memory;
+    release_receive_buffer(stream);
+    stream->data = data;
     stream->data_pages = pages;
+    stream->first = 0;
+    receive_pages += pages;
     return true;
 }
 
@@ -282,15 +298,26 @@ static err_t received_owned(void *context, struct tcp_pcb *pcb, struct pbuf *p, 
         notify(s);
         return ERR_OK;
     }
-    if (error != ERR_OK || p->tot_len > STREAM_RECEIVE_BYTES - s->count ||
-        !receive_buffer(s, STREAM_RECEIVE_BYTES / 4096u))
+    if (error != ERR_OK || p->tot_len > STREAM_RECEIVE_BYTES - s->count)
         return ERR_MEM;
+    unsigned capacity = s->data_pages * STREAM_PAGE_BYTES;
+    if (p->tot_len > capacity - s->count)
+    {
+        unsigned pages = (s->count + p->tot_len + STREAM_PAGE_BYTES - 1) / STREAM_PAGE_BYTES;
+        unsigned doubled = s->data_pages * 2;
+        if (doubled > STREAM_RECEIVE_BYTES / STREAM_PAGE_BYTES)
+            doubled = STREAM_RECEIVE_BYTES / STREAM_PAGE_BYTES;
+        unsigned preferred = pages > doubled ? pages : doubled;
+        if (!receive_buffer(s, preferred) && (preferred == pages || !receive_buffer(s, pages)))
+            return ERR_MEM;
+        capacity = s->data_pages * STREAM_PAGE_BYTES;
+    }
     for (struct pbuf *q = p; q; q = q->next)
     {
         if (!q->len)
             continue;
-        unsigned end = (s->first + s->count) % STREAM_RECEIVE_BYTES;
-        unsigned first = q->len < STREAM_RECEIVE_BYTES - end ? q->len : STREAM_RECEIVE_BYTES - end;
+        unsigned end = (s->first + s->count) % capacity;
+        unsigned first = q->len < capacity - end ? q->len : capacity - end;
         lume_worker_copy(s->data + end, q->payload, first);
         lume_worker_copy(s->data, (const unsigned char *)q->payload + first, q->len - first);
         s->count += q->len;
@@ -347,10 +374,7 @@ static void close_stream(struct stream *s)
         if (tcp_close(s->pcb) != ERR_OK)
             tcp_abort(s->pcb);
     }
-    for (unsigned i = 0; i < s->data_pages; ++i)
-        if (!lume_page_free((uintptr_t)s->data + (uint64_t)i * 4096u))
-            lume_fail("stream receive buffer release");
-    receive_pages -= s->data_pages;
+    release_receive_buffer(s);
     unsigned owner = s->owner, handle = s->handle;
     *s = (struct stream){0};
     publish_stream(s, owner, handle);
@@ -502,7 +526,7 @@ static int stream_request_owned(unsigned pid, unsigned op, struct lume_stream_re
         IP_ADDR4(&address, r->address[0], r->address[1], r->address[2], r->address[3]);
         if (op == LUME_DATAGRAM_CONNECT || op == LUME_DATAGRAM_LISTEN)
         {
-            if (!receive_buffer(s, STREAM_PACKET_COUNT * LUME_IO_BYTES / 4096u))
+            if (!receive_buffer(s, STREAM_PACKET_COUNT * LUME_IO_BYTES / STREAM_PAGE_BYTES))
             {
                 close_stream(s);
                 return -LUME_ENOMEM;
@@ -684,10 +708,11 @@ static int stream_request_owned(unsigned pid, unsigned op, struct lume_stream_re
         if (!s->count)
             return s->failed ? -(int)s->failure : s->eof ? 0 : -LUME_EAGAIN;
         unsigned n = r->count < s->count ? r->count : s->count;
-        unsigned first = n < STREAM_RECEIVE_BYTES - s->first ? n : STREAM_RECEIVE_BYTES - s->first;
+        unsigned capacity = s->data_pages * STREAM_PAGE_BYTES;
+        unsigned first = n < capacity - s->first ? n : capacity - s->first;
         lume_worker_copy(r->data, s->data + s->first, first);
         lume_worker_copy(r->data + first, s->data, n - first);
-        s->first = (s->first + n) % STREAM_RECEIVE_BYTES;
+        s->first = (s->first + n) % capacity;
         s->count -= n;
         if (s->pcb)
             tcp_recved(s->pcb, (u16_t)n);
