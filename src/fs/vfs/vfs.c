@@ -431,7 +431,7 @@ static int node_access(const struct lume_files *, const struct node *, unsigned)
 static int node_access_with(const struct lume_files *, const struct node *, unsigned, unsigned);
 static int64_t node_mode(const struct node *);
 static int set_node_mode(struct node *, unsigned);
-static int64_t mkdir_mode(struct lume_files *, const char *, unsigned);
+static int64_t mkdir_mode(struct lume_files *, const char *, unsigned, char[LUME_FILES_PATH_MAX]);
 
 static bool native_storage(const struct node *node)
 {
@@ -3970,11 +3970,12 @@ int64_t lume_vfs_file_mode_wait(struct lume_files *files, unsigned operation,
         }
         return fd;
     }
+    char canonical[LUME_FILES_PATH_MAX];
     if (operation == LUME_FILE_MODE_MKDIR)
-        return request->mode & ~01777u ? -LUME_EINVAL : mkdir_mode(files, input, request->mode);
+        return request->mode & ~01777u ? -LUME_EINVAL
+                                      : mkdir_mode(files, input, request->mode, canonical);
     bool nofollow =
         !compat && operation == LUME_FILE_MODE_PATH && (request->flags & LUME_FILES_MODE_NOFOLLOW);
-    char canonical[LUME_FILES_PATH_MAX];
     const struct lume_inode_access change = {UINT32_MAX, UINT32_MAX, request->mode};
     int index;
     if (operation == LUME_FILE_MODE_FD)
@@ -4821,9 +4822,10 @@ int64_t lume_vfs_fd_call(struct lume_files *f, unsigned op, struct lume_fd_reque
     }
 }
 
-static int64_t mkdir_mode(struct lume_files *f, const char *input, unsigned mode)
+static int64_t mkdir_mode(struct lume_files *f, const char *input, unsigned mode,
+                          char p[LUME_FILES_PATH_MAX])
 {
-    char p[LUME_FILES_PATH_MAX] = {0};
+    p[0] = 0;
     int r = resolve_path(f, input, p, false, true);
     if (r >= 0)
         return -LUME_EEXIST;
@@ -4835,7 +4837,8 @@ static int64_t mkdir_mode(struct lume_files *f, const char *input, unsigned mode
 
 int64_t lume_vfs_mkdir(struct lume_files *files, const char *input)
 {
-    return mkdir_mode(files, input, UINT32_MAX);
+    char canonical[LUME_FILES_PATH_MAX];
+    return mkdir_mode(files, input, UINT32_MAX, canonical);
 }
 
 int64_t lume_vfs_remove(struct lume_files *files, const char *input, bool directory)
